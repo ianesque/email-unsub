@@ -1,29 +1,29 @@
 # email-unsub
 
-A [Claude Code](https://claude.com/claude-code) skill that unsubscribes you from marketing email in bulk. It reads the mail that Mail.app has already downloaded on your Mac, so it covers every account you use there, with no mail passwords or API keys.
+A [Claude Code](https://claude.com/claude-code) skill that unsubscribes you from marketing email in bulk. It reads the mail that Mail.app has already downloaded on your Mac, so it covers every account you use there, with no mail passwords or API keys. If you don't use Mail.app, it can read one Gmail account directly (beta).
 
 You approve the list before anything is contacted.
 
 ## What it does
 
 1. **Scans** recent mail headers and groups them by sender.
-2. **Sorts** senders into unsubscribe, keep and spam. Banks, health, government, utilities and anything with receipts are kept. People and charities need your OK by name.
+2. **Sorts** senders into unsubscribe, keep and spam. Banks, health, government, utilities and anything with receipts are kept. People and charities need your OK by name. So does anyone you've written to, or who has sent you an order, receipt or login code: the scan finds those in your own mail and marks them "probably keep".
 3. **Asks you** to approve the list.
 4. **Unsubscribes**, trying the cheapest way first: the standard one-click request (RFC 8058), then an unsubscribe email, then the link in a headless browser. If a page needs unusual steps, a Claude subagent plans the clicks and the script performs them, up to 5 rounds.
 5. **Remembers** every decision, and reports senders that keep mailing you anyway.
-6. **Optionally** adds Mail.app rules that move unsubscribed senders to Junk. Off by default.
+6. **Optionally** sends unsubscribed senders to Junk (Mail.app) or Spam (Gmail). Off by default.
 
 Spam is never contacted, because unsubscribing from spam confirms that your address works.
 
 ## Requirements
 
-- macOS, with your accounts set up in **Mail.app**
+- macOS, with your accounts set up in **Mail.app**, or a Gmail account
 - [Claude Code](https://claude.com/claude-code)
 - [uv](https://docs.astral.sh/uv/) (`brew install uv`), which fetches Python 3.12 and Playwright by itself
 - Google Chrome, or a running [Lightpanda](https://github.com/lightpanda-io/browser) server, for links that need a page
-- **Full Disk Access** for the app you run Claude Code in (System Settings → Privacy & Security → Full Disk Access). Restart the app afterwards.
+- For Mail.app: **Full Disk Access** for the app you run Claude Code in (System Settings → Privacy & Security → Full Disk Access). Restart the app afterwards.
 
-macOS asks once for permission to control Mail. It is used to send unsubscribe emails and, if you turn them on, to manage the Junk rules.
+With Mail.app, macOS asks once for permission to control Mail. It is used to send unsubscribe emails and, if you turn them on, to manage the Junk rules.
 
 ## Install
 
@@ -47,9 +47,30 @@ git clone https://github.com/ianesque/email-unsub.git ~/.claude/skills/email-uns
 Use one method or the other, not both.
 </details>
 
+## Using Gmail without Mail.app (beta)
+
+This mode is tested against a simulated Gmail server, not yet widely on real accounts. Please report problems.
+
+1. Turn on 2-Step Verification for your Google account, then create an [app password](https://myaccount.google.com/apppasswords). Some work and school accounts don't allow these.
+2. From the skill's folder, in your own terminal:
+
+   ```bash
+   ./unsub.py setup --gmail you@gmail.com
+   ```
+
+   ```bash
+   ./unsub.py gmail-login
+   ```
+
+   The second command asks for the app password and stores it in your macOS Keychain. Never paste it into a chat.
+
+If you also turn on `--junk-rules`, each run moves new inbox mail from senders you unsubscribed from to Spam. That also reports it to Gmail as spam. Gmail filters can't send mail to Spam, so for mail that arrives between runs the skill writes `~/.local/share/email-unsub/gmail_filters.xml`. Import it in Gmail under Settings → Filters and Blocked Addresses to label that mail "Unsubscribed" and skip the inbox.
+
+To stop, run `./unsub.py setup --mail-app` and delete the app password in your Google account.
+
 ## Privacy and safety
 
-- Your mail is read locally. Sender names, domains and a few subject lines are shown to Claude so it can sort them. Message bodies are not read during a scan, and unsubscribe links normally stay out of the conversation.
+- With Mail.app, your mail is read locally. In Gmail mode, message headers are fetched from Google straight to your Mac. Sender names, domains and a few subject lines are shown to Claude so it can sort them. Message bodies are not read during a scan, and unsubscribe links normally stay out of the conversation.
 - Unsubscribing contacts the senders you approved, as clicking their link would.
 - Web pages are treated as untrusted. The script only clicks, ticks boxes, or types your own address into an unsubscribe field. It stays on the sender's site or a known mailing provider, refuses downloads, and stops at logins, CAPTCHAs, and text aimed at an AI.
 - The browser never uses your own profile or logins.
@@ -62,7 +83,7 @@ Ask Claude to change any of these, or run `unsub.py` from the skill's folder you
 | Command | Effect |
 |---|---|
 | `unsub.py setup --own-domain example.com` | Never unsubscribe your own domain |
-| `unsub.py setup --junk-rules on` | Also send unsubscribed senders to Junk |
+| `unsub.py setup --junk-rules on` | Also send unsubscribed senders to Junk, or Gmail's Spam |
 | `unsub.py setup --protect example.com` | Never let the Junk rules block this domain |
 | `unsub.py mark kept example.com` | Never unsubscribe this sender |
 | `unsub.py block --dry-run` | List what the Junk rules would block, without changing Mail |
@@ -81,6 +102,10 @@ The tests use fake pages and contact no real site.
 
 ```bash
 uv run --with playwright --python 3.12 python -I test_browser.py
+```
+
+```bash
+uv run --with playwright --python 3.12 python -I test_gmail.py
 ```
 
 Set `UNSUB_CDP=chrome` to test Chrome when Lightpanda is running.

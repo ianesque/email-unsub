@@ -6,16 +6,15 @@
 """unsub.py — Bulk unsubscribe helper for the email-unsub Claude skill.
 
 Usage (called by the skill, not directly):
-  unsub.py setup [--own-domain D]... [--protect D]... [--junk-rules on|off]   # check access, save preferences
-  unsub.py scan [--days 180]               # scan Mail.app (all accounts, incl. Gmail), classify the senders
+  unsub.py setup [--own-domain D]... [--protect D]... [--junk-rules on|off] [--gmail ADDRESS | --mail-app]
+                                           # check access, save preferences
+  unsub.py gmail-login                     # the user runs this in a terminal: saves a Google app password in Keychain
+  unsub.py scan [--days 180]               # read Mail.app (all accounts) or Gmail, classify the senders
   unsub.py apply <decisions.json> [--dry-run] [--no-browser]  # execute confirmed unsubs, record every decision in the state file
   unsub.py replay <plan.json> [--probe]    # tier 2: run a Sonnet plan for pages the browser could not finish
   unsub.py browse-probe <domain>...        # test: open the named senders' unsubscribe pages, never click
   unsub.py mark <status> <domain>...       # record a status by hand (e.g. kept, spam_no_action)
   unsub.py block [--dry-run]               # make Mail's Junk rules match the unsubscribed senders
-  unsub.py extract-senders                 # Gmail-MCP fallback: read search JSON from stdin, return compact sender list
-  unsub.py extract-urls                    # Gmail-MCP fallback: read email body from stdin, return unsub URLs as JSON
-  unsub.py logged-domains                  # JSON array of domains already in the state file
   unsub.py validate-post <url>             # safety-check a POST URL
   unsub.py validate-mailto <url>           # safety-check a mailto URL
   unsub.py execute-post <url>              # send one RFC 8058 POST unsub
@@ -23,17 +22,19 @@ Usage (called by the skill, not directly):
   unsub.py report                          # summarize the audit log
 
 Data: ~/.local/share/email-unsub (EMAIL_UNSUB_HOME overrides).
-Requires macOS, Mail.app, and Full Disk Access for the calling app to read ~/Library/Mail.
+Requires macOS, and either Mail.app with Full Disk Access for the calling app (~/Library/Mail), or Gmail over IMAP.
 """
 import asyncio
 import contextlib
 import email
 import email.policy
 import glob
+import imaplib
 import ipaddress
 import json
 import os
 import re
+import smtplib
 import socket
 import sqlite3
 import subprocess
@@ -45,9 +46,11 @@ import urllib.request
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from email.message import EmailMessage
 from email.parser import BytesHeaderParser
 from email.utils import getaddresses, parsedate_to_datetime
 from pathlib import Path
+from xml.sax.saxutils import quoteattr
 
 # Everything the tool writes lives here (private to the user); EMAIL_UNSUB_HOME moves it
 DATA_DIR = Path(os.environ.get('EMAIL_UNSUB_HOME') or Path.home() / '.local/share/email-unsub').expanduser()
@@ -65,11 +68,14 @@ OUTLINE_FILE = RUN_DIR / 'outlines.json'
 PROBE_OUTLINE_FILE = RUN_DIR / 'outlines_probe.json'
 MANUAL_FILE = RUN_DIR / 'manual.txt'
 BLOCK_FILE = RUN_DIR / 'blocked.txt'
+HISTORY_FILE = RUN_DIR / 'gmail_history.json'
+FILTER_FILE = DATA_DIR / 'gmail_filters.xml'
 
 DEFAULT_CONFIG = {
     'own_domains': [],    # the user's own mail domains: never unsubscribed
     'protect': [],        # extra domains the Junk rules must never block (subdomains included)
-    'junk_rules': False,  # True: unsubscribed senders also go to Junk through Mail.app rules
+    'junk_rules': False,  # True: unsubscribed senders also go to Junk (Mail.app rules) or Spam (Gmail)
+    'gmail': '',          # a Gmail address: read that account over IMAP instead of Mail.app
 }
 STATUSES = {'unsubscribed', 'attempted_failed', 'blocked_validator', 'spam_no_action', 'kept', 'manual_needed'}
 LEAK_GRACE = timedelta(days=7)
@@ -334,111 +340,6 @@ def classify(s: dict, state: dict[str, dict]) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# Extract unsubscribe URLs from email body text (HTML or plain text)
-# Reads from stdin, prints JSON with extracted URLs.
-# ---------------------------------------------------------------------------
-
-# Patterns for finding unsubscribe URLs in email bodies
-_UNSUB_HREF_RE = re.compile(
-    r'<a\s[^>]*href=["\']([^"\']+)["\'][^>]*>([^<]*)</a>',
-    re.IGNORECASE | re.DOTALL,
-)
-_UNSUB_KEYWORDS = re.compile(
-    r'unsub|opt[\-_\s]?out|email[\-_\s]?preferences|manage[\-_\s]?subscriptions',
-    re.IGNORECASE,
-)
-_UNSUB_PATH_RE = re.compile(
-    r'https?://[^\s"\'<>]+(?:/unsub|/opt[\-_]?out|/unsubscribe|unsubscribe=)[^\s"\'<>]*',
-    re.IGNORECASE,
-)
-
-
-def cmd_extract_senders() -> None:
-    """Read Gmail MCP search results JSON from stdin, group by sender domain, print compact JSON.
-
-    Filters out domains already in the state file.
-    Input: raw MCP tool result JSON (array with text field containing messages JSON)
-    Output: JSON array of {domain, name, count, subjects, message_id}
-    """
-    raw = sys.stdin.read()
-    data = json.loads(raw)
-
-    # MCP returns [{type: "text", text: "..."}]
-    text = data[0]['text'] if isinstance(data, list) and data else raw
-    parsed = json.loads(text)
-    messages = parsed.get('messages', [])
-
-    state = load_state()
-
-    senders: dict[str, dict] = {}
-    for msg in messages:
-        h = msg.get('headers', {})
-        from_raw = h.get('From', '')
-        domain = sender_domain(from_raw)
-
-        if domain in state or kept_match(domain, state):
-            continue
-
-        subject = h.get('Subject', '')
-        mid = msg.get('messageId', '')
-
-        if domain not in senders:
-            senders[domain] = {
-                'domain': domain,
-                'name': sender_name(from_raw),
-                'count': 0,
-                'subjects': [],
-                'message_id': mid,
-            }
-        s = senders[domain]
-        s['count'] += 1
-        if subject and len(s['subjects']) < 3 and subject not in s['subjects']:
-            s['subjects'].append(subject[:80])
-
-    result = sorted(senders.values(), key=lambda x: -x['count'])
-    # Compact output: one line per sender for readability
-    print(json.dumps(result, separators=(',', ':')))
-
-
-def cmd_extract_urls() -> None:
-    """Read email body from stdin, extract unsubscribe URLs, print JSON."""
-    body = sys.stdin.read()
-    http_urls: list[str] = []
-    mailto_urls: list[str] = []
-    seen: set[str] = set()
-
-    # 1. HTML <a href> tags where href or link text contains unsub keywords
-    for match in _UNSUB_HREF_RE.finditer(body):
-        href, text = match.group(1), match.group(2)
-        if _UNSUB_KEYWORDS.search(href) or _UNSUB_KEYWORDS.search(text):
-            url = href.strip()
-            if url.startswith('mailto:'):
-                if url not in seen:
-                    mailto_urls.append(url)
-                    seen.add(url)
-            elif url.startswith('http') and url not in seen:
-                http_urls.append(url)
-                seen.add(url)
-
-    # 2. Plain-text URLs with unsubscribe in path/query
-    for match in _UNSUB_PATH_RE.finditer(body):
-        url = match.group(0).rstrip('.,;)>]')
-        if url not in seen:
-            http_urls.append(url)
-            seen.add(url)
-
-    print(json.dumps({
-        'http_urls': http_urls[:5],
-        'mailto_urls': mailto_urls[:3],
-    }))
-
-
-def cmd_logged_domains() -> None:
-    """Print JSON array of domains already recorded in the state file."""
-    print(json.dumps(sorted(load_state())))
-
-
-# ---------------------------------------------------------------------------
 # emlx parsing (headers only — ~15x faster than parsing whole messages)
 # ---------------------------------------------------------------------------
 
@@ -524,12 +425,134 @@ def _msg_date(msg: email.message.EmailMessage) -> datetime | None:
         return None
 
 
+# ---------------------------------------------------------------------------
+# Gmail over IMAP (for people who do not use Mail.app)
+# The app password is typed by the user into Keychain and only ever read here.
+# ---------------------------------------------------------------------------
+GMAIL_IMAP = ('imap.gmail.com', 993)
+_FIELDS = 'FROM TO DELIVERED-TO SUBJECT DATE LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST'
+
+
+def _gmail_password(addr: str) -> str:
+    r = subprocess.run(['security', 'find-generic-password', '-s', 'email-unsub', '-a', addr, '-w'],
+                       check=False, capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError('no Gmail app password saved: the user must run "unsub.py gmail-login" in a terminal')
+    return r.stdout.strip().replace(' ', '')
+
+
+def _gmail_connect() -> imaplib.IMAP4:
+    con = imaplib.IMAP4_SSL(*GMAIL_IMAP, timeout=60)
+    addr = load_config()['gmail']
+    con.login(addr, _gmail_password(addr))
+    return con
+
+
+def _gmail_folder(con: imaplib.IMAP4, flag: str) -> str:
+    """The quoted name of a special folder; names are translated, the flags are not."""
+    for raw in con.list()[1]:
+        if m := re.match(rb'\((.*?)\) (?:"[^"]*"|NIL) (.+)$', raw or b''):
+            if flag.encode() in m.group(1).split():
+                return m.group(2).decode()
+    raise RuntimeError(f'Gmail shows no {flag[1:]} folder over IMAP: Gmail Settings > Labels > tick "Show in IMAP"')
+
+
+def _gmail_search(con: imaplib.IMAP4, query: str) -> list[bytes]:
+    typ, data = con.uid('SEARCH', 'X-GM-RAW', '"' + query.replace('"', '\\"') + '"')
+    if typ != 'OK':
+        raise RuntimeError('Gmail refused the search')
+    return (data[0] or b'').split()
+
+
+def _gmail_fetch(con: imaplib.IMAP4, uids: list[bytes], fields: str = _FIELDS) -> list[tuple[bytes, EmailMessage]]:
+    out = []
+    for i in range(0, len(uids), 500):
+        typ, data = con.uid('FETCH', b','.join(uids[i:i + 500]).decode(), f'(UID BODY.PEEK[HEADER.FIELDS ({fields})])')
+        if typ != 'OK':
+            raise RuntimeError('Gmail refused to list messages')
+        for part in data:
+            if isinstance(part, tuple) and (m := re.search(rb'UID (\d+)', part[0])):
+                out.append((m.group(1), _HEADER_PARSER.parsebytes(part[1])))
+    return out
+
+
+def _header_row(msg: EmailMessage) -> tuple[str, str, str]:
+    raw = str(msg.get('From', '') or '')
+    addr = next((a for _, a in getaddresses([raw]) if '@' in a), '')
+    return addr.lower(), sender_name(raw), str(msg.get('Subject', '') or '')
+
+
+def _gmail_scan(days: int) -> list[EmailMessage]:
+    con = _gmail_connect()
+    try:
+        con.select(_gmail_folder(con, '\\All'), readonly=True)
+        msgs = [m for _, m in _gmail_fetch(con, _gmail_search(con, f'newer_than:{days}d -in:sent -in:drafts'))]
+        # Receipts and codes matter even when they are older than the scan
+        older = _gmail_search(con, 'newer_than:2y -in:sent subject:(order OR shipped OR shipment OR delivery OR receipt OR invoice OR code '
+                                   'OR password OR booking OR reservation OR appointment OR refund OR payment OR statement OR account)')
+        rows = [_header_row(m) for m in msgs] + [_header_row(m) for _, m in _gmail_fetch(con, older, 'FROM SUBJECT')]
+        con.select(_gmail_folder(con, '\\Sent'), readonly=True)
+        wrote_to = set()
+        for _, m in _gmail_fetch(con, _gmail_search(con, 'newer_than:2y'), 'TO CC SUBJECT'):
+            if 'unsub' in str(m.get('Subject', '') or '').lower():
+                continue
+            for _, a in getaddresses([str(v) for h in ('To', 'Cc') for v in (m.get_all(h) or [])]):
+                if '@' in a and 'unsub' not in a.lower():
+                    wrote_to.add(a.lower().rsplit('@', 1)[-1])
+    finally:
+        con.logout()
+    HISTORY_FILE.write_text(json.dumps({'rows': rows, 'wrote_to': sorted(wrote_to)}, ensure_ascii=False))
+    return msgs
+
+
+def _history() -> tuple[list[tuple[str, str, str]], set[str]]:
+    """((sender address, name, subject) of received mail, domains the user has written to).
+    Unsubscribe requests do not count as writing to someone. Raises if the evidence is not available."""
+    if load_config()['gmail']:
+        if not HISTORY_FILE.exists():
+            raise RuntimeError('run a scan first')
+        h = json.loads(HISTORY_FILE.read_text())
+        return [tuple(r) for r in h['rows']], set(h['wrote_to'])
+    dbs = sorted(glob.glob(str(MAIL_ROOT / 'V*/MailData/Envelope Index')))
+    if not dbs:
+        raise RuntimeError('Mail index not found')
+    con = sqlite3.connect(f'file:{dbs[-1]}?mode=ro', uri=True)
+    try:
+        rows = [((a or '').lower(), n or '', s or '') for a, n, s in con.execute(
+            'select a.address, a.comment, s.subject from messages m join addresses a on a.ROWID = m.sender '
+            'join subjects s on s.ROWID = m.subject')]
+        sent = ' or '.join(f"b.url like '%{w}%'" for w in ('Sent', 'Gesendet', 'Envoy', 'Enviad', 'Inviat', 'Verzonden'))
+        wrote_to = {(a or '').lower().rsplit('@', 1)[-1] for (a,) in con.execute(
+            'select distinct r.address from messages m join recipients x on x.message = m.ROWID '
+            'join addresses r on r.ROWID = x.address join subjects s on s.ROWID = m.subject join mailboxes b on b.ROWID = m.mailbox '
+            f"where ({sent}) and s.subject not like '%unsub%' and r.address not like '%unsub%'")}
+    finally:
+        con.close()
+    return rows, wrote_to
+
+
+def _personal_evidence() -> dict[str, str]:
+    """{domain: why the user probably wants to keep it}, from their own mail."""
+    try:
+        rows, wrote_to = _history()
+    except (RuntimeError, sqlite3.Error) as e:
+        print(f'WARNING: could not check who you write to or get receipts from ({e})')
+        return {}
+    why = {a.rsplit('@', 1)[-1]: f'sent "{s[:50]}"' for a, _, s in rows if TRANSACTIONAL_RE.search(s)}
+    return why | {d: 'you have written to them' for d in wrote_to}
+
+
 def cmd_scan(days: int) -> None:
     t0 = time.time()
     now = datetime.now(UTC)
     cutoff = now - timedelta(days=days)
-    files, source = _recent_emlx(cutoff)
-    if not files:
+    gmail = load_config()['gmail']
+    if gmail:
+        messages, source = _gmail_scan(days), 'Gmail'
+    else:
+        files, source = _recent_emlx(cutoff)
+        messages = (parse_emlx_headers(path) for path in files)
+    if not gmail and not files:
         print(json.dumps({'error': 'no_emlx_files', 'hint': 'Grant Full Disk Access to the app running Claude'}))
         return
 
@@ -540,8 +563,7 @@ def cmd_scan(days: int) -> None:
     senders: dict[str, dict] = {}
     leaks: dict[str, dict] = {}
     scanned = 0
-    for path in files:
-        msg = parse_emlx_headers(path)
+    for msg in messages:
         if not msg:
             continue
         dt = _msg_date(msg)
@@ -577,10 +599,16 @@ def cmd_scan(days: int) -> None:
             s['mailto_url'] = mailto_urls[0]
         s['one_click'] = s['one_click'] or (is_one_click and bool(http_urls))
 
+    evidence = _personal_evidence()
     buckets: dict[str, list[dict]] = defaultdict(list)
     for s in sorted(senders.values(), key=lambda x: -x['count']):
         s['method'] = 'one-click' if s['one_click'] else 'link' if s['http_url'] else 'mailto'
         s['bucket'], s['reason'] = classify(s, state)
+        if s['bucket'] in ('ambiguous', 'review') and (why := evidence.get(s['domain'])):
+            if s['reason'].startswith('CHECK:'):
+                s['reason'] += f'; {why}'
+            else:
+                s['bucket'], s['reason'] = 'probably_keep', why
         buckets[s['bucket']].append(s)
 
     SCAN_FILE.write_text(json.dumps({
@@ -597,13 +625,17 @@ def cmd_scan(days: int) -> None:
 
     print(f'Scanned {scanned} messages from the last {days} days via {source} in {time.time() - t0:.1f}s')
     print(f'Senders with List-Unsubscribe: {len(senders)}')
-    for b in ('kept', 'processed', 'own', 'spam', 'keep', 'review', 'ambiguous'):
-        print(f'  {b:10} {len(buckets[b])}')
+    for b in ('kept', 'processed', 'own', 'spam', 'keep', 'probably_keep', 'review', 'ambiguous'):
+        print(f'  {b:13} {len(buckets[b])}')
     print(f'Leaks (unsubscribed >7d ago, still sending): {len(leaks)}')
     print(f'Files: {SCAN_FILE}  {AMBIGUOUS_FILE}  {PEOPLE_FILE}')
     if buckets['keep']:
         print('\n--- auto KEEP (critical) ---')
         for s in buckets['keep']:
+            print(f"{s['domain']}\t{s['count']}\t{s['name']}\t{s['reason']}")
+    if buckets['probably_keep']:
+        print('\n--- probably KEEP (evidence from your own mail; a fake shop can also "confirm an order") ---')
+        for s in buckets['probably_keep']:
             print(f"{s['domain']}\t{s['count']}\t{s['name']}\t{s['reason']}")
     if len(buckets['ambiguous']) <= 60:
         print('\n--- ambiguous (domain, count, method, name, subjects) ---')
@@ -648,6 +680,18 @@ def _mailto(mailto: str) -> bool:
     if not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', to_addr):
         _log_action(mailto, 'mailto', False, blocked='invalid to_addr after sanitize')
         return False
+    if addr := load_config()['gmail']:
+        out = EmailMessage()
+        out['From'], out['To'], out['Subject'] = addr, to_addr, subject
+        try:
+            with smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=30) as smtp:
+                smtp.login(addr, _gmail_password(addr))
+                smtp.send_message(out)
+            ok = True
+        except (OSError, smtplib.SMTPException, RuntimeError):
+            ok = False
+        _log_action(mailto, 'mailto', ok)
+        return ok
     script = (
         'tell application "Mail"\n'
         f'    set m to make new outgoing message with properties {{subject:"{subject}", content:""}}\n'
@@ -1127,6 +1171,8 @@ def cmd_apply(decisions_path: str, dry_run: bool, no_browser: bool = False) -> N
             refused.append((d, f'on keep list ({k})'))
         elif s['bucket'] == 'review' and d not in decisions.get('approved_review', []):
             refused.append((d, 'person/charity — list it in "approved_review" only after the user names it'))
+        elif s['bucket'] == 'probably_keep' and d not in decisions.get('approved_review', []):
+            refused.append((d, f'probably keep: {s["reason"]} — list it in "approved_review" only after the user names it'))
         elif s['reason'].startswith('CHECK:'):
             refused.append((d, f"flagged: {s['reason'][7:]}"))
         else:
@@ -1377,7 +1423,7 @@ RULE_SIZE = 100
 TRANSACTIONAL_RE = re.compile(
     r"\border\b.{0,50}(#|\d{5}|confirm|shipped|delivered|on the way|preparing)|order confirm|shipment from|your package|"
     r"out for delivery|^shipped|kit shipped|delivery confirmation|verification code|security code|two-step|passkey|"
-    r"password|verify your .{0,20}email|(booking|reservation|appointment).{0,40}(confirm|#|cancel|has been set|today)|"
+    r"\bpassword|verify your .{0,20}email|(booking|reservation|appointment).{0,40}(confirm|#|cancel|has been set|today)|"
     r"confirm your reservation|invoice|your receipt( \+| from| for|$)|(tax|donation) receipt|giving statement|edelivery|"
     r"your payment|refund|information about your account|policy renewal|retirement plan|account has been created|"
     r"activate .{0,20}account|account deletion|changes were made to your|claim appointment",
@@ -1397,22 +1443,10 @@ SHARED_RE = re.compile(
 def _block_plan(state: dict[str, dict]) -> tuple[list[str], list[tuple[str, str]]]:
     """(rule expressions, [(domain, why it is not blocked)]). Whole domain where that is safe; only the
     newsletter's own address on shared domains; nothing that also sends orders, codes or statements."""
-    dbs = sorted(glob.glob(str(MAIL_ROOT / 'V*/MailData/Envelope Index')))
-    if not dbs:
-        sys.exit('Mail index not found: cannot tell which senders also send receipts, so nothing was blocked')
-    con = sqlite3.connect(f'file:{dbs[-1]}?mode=ro', uri=True)
-    rows = con.execute('select a.address, a.comment, s.subject from messages m join addresses a on a.ROWID = m.sender '
-                       'join subjects s on s.ROWID = m.subject').fetchall()
-    # Domains the user has written to (unsubscribe requests aside) are correspondents, not just lists
-    wrote_to = {(a or '').lower().rsplit('@', 1)[-1] for (a,) in con.execute(
-        "select distinct r.address from messages m join recipients x on x.message = m.ROWID "
-        "join addresses r on r.ROWID = x.address join subjects s on s.ROWID = m.subject join mailboxes b on b.ROWID = m.mailbox "
-        "where b.url like '%Sent%' and s.subject not like '%unsub%' and r.address not like '%unsub%'")}
-    con.close()
+    rows, wrote_to = _history()
     seen: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
     for addr, name, subject in rows:
-        addr = (addr or '').lower()
-        seen[addr.rsplit('@', 1)[-1]].append((addr, name or '', subject or ''))
+        seen[addr.rsplit('@', 1)[-1]].append((addr, name, subject))
 
     protect = load_config()['protect']
     exprs, skipped = [], []
@@ -1510,15 +1544,68 @@ def _osa(script: str, *argv: str) -> str:
     return r.stdout.strip()
 
 
+def _gmail_filters(exprs: list[str]) -> str:
+    """Gmail filters cannot send to Spam, so these label the mail and skip the inbox."""
+    entries = ''
+    for i in range(0, len(exprs), 25):
+        senders = ' OR '.join(e.lstrip('@') for e in exprs[i:i + 25])
+        props = {'from': senders, 'label': 'Unsubscribed', 'shouldArchive': 'true'}
+        entries += '<entry><category term="filter"/><title>email-unsub</title>' + ''.join(
+            f'<apps:property name={quoteattr(k)} value={quoteattr(v)}/>' for k, v in props.items()) + '</entry>\n'
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n<feed xmlns="http://www.w3.org/2005/Atom" '
+            f'xmlns:apps="http://schemas.google.com/apps/2006">\n<title>Mail Filters</title>\n{entries}</feed>\n')
+
+
+def _gmail_block(exprs: list[str], summary: str, dry_run: bool) -> None:
+    """Move inbox mail that arrived after the day of the unsubscribe to Spam. Older mail is never touched."""
+    state = load_state()
+    moved = 0
+    try:
+        con = _gmail_connect()
+        try:
+            spam = _gmail_folder(con, '\\Junk')
+            con.select('INBOX', readonly=dry_run)
+            for i in range(0, len(exprs), 25):
+                chunk = exprs[i:i + 25]
+                since = {e: state.get(e.rsplit('@', 1)[-1], {}).get('date', '9999-12-31') for e in chunk}
+                query = f"after:{min(since.values()).replace('-', '/')} {{{' '.join('from:' + e.lstrip('@') for e in chunk)}}}"
+                hits = []
+                for uid, msg in _gmail_fetch(con, _gmail_search(con, query), 'FROM DATE'):
+                    addr, dt = _header_row(msg)[0], _msg_date(msg)
+                    if dt and any((addr.endswith(e) if e[0] == '@' else addr == e) and dt.date().isoformat() > d for e, d in since.items()):
+                        hits.append(uid)
+                if hits and not dry_run and con.uid('MOVE', b','.join(hits).decode(), spam)[0] != 'OK':
+                    raise RuntimeError('Gmail refused the move')
+                moved += len(hits)
+        finally:
+            con.logout()
+    except (RuntimeError, OSError, imaplib.IMAP4.error) as e:
+        print(f'WARNING: Gmail Spam not updated ({str(e)[:150]}). Run: unsub.py block')
+        return
+    if dry_run:
+        print(f'Gmail (dry run): would move {moved} inbox messages to Spam. {summary}')
+        return
+    FILTER_FILE.write_text(_gmail_filters(exprs))
+    print(f'Gmail: moved {moved} inbox messages to Spam. {summary}')
+    print(f'Filters to import in Gmail (Settings > Filters and Blocked Addresses > Import filters): {FILTER_FILE}')
+
+
 def cmd_block(dry_run: bool = False) -> None:
     """Make Mail's Junk rules match the state file. Only rules named RULE_PREFIX* are ever touched.
     Off unless the user turned junk_rules on; a dry run always works."""
     if not dry_run and not load_config()['junk_rules']:
         return
-    exprs, skipped = _block_plan(load_state())
+    try:
+        exprs, skipped = _block_plan(load_state())
+    except (RuntimeError, sqlite3.Error) as e:
+        print(f'WARNING: Junk not updated, cannot tell which senders also send receipts ({e})')
+        return
     BLOCK_FILE.write_text('BLOCKED (to Junk)\n' + ''.join(f'  {e}\n' for e in exprs)
                           + '\nNOT BLOCKED\n' + ''.join(f'  {d} — {why}\n' for d, why in skipped))
     summary = f'{len(exprs)} blocked, {len(skipped)} left alone. List: {BLOCK_FILE}'
+    if load_config()['gmail']:
+        _gmail_block(exprs, summary, dry_run)
+        return
     if dry_run:
         print(f'Mail Junk rules (dry run): {summary}')
         return
@@ -1551,6 +1638,13 @@ def cmd_setup(args: list[str]) -> None:
         for i, a in enumerate(args[:-1]):
             if a == flag:
                 cfg[key] = sorted({*cfg[key], args[i + 1].lower().lstrip('@')})
+    if '--gmail' in args:
+        addr = (args[args.index('--gmail') + 1:] or [''])[0].lower()
+        if not re.fullmatch(r'[^@\s-][^@\s]*@[^@\s]+\.[^@\s]+', addr):
+            sys.exit('--gmail takes an email address')
+        cfg['gmail'] = addr
+    if '--mail-app' in args:
+        cfg['gmail'] = ''
     if '--junk-rules' in args:
         value = args[args.index('--junk-rules') + 1:][:1]
         if value not in (['on'], ['off']):
@@ -1559,9 +1653,15 @@ def cmd_setup(args: list[str]) -> None:
     CONFIG_FILE.write_text(json.dumps(cfg, indent=2) + '\n')
 
     try:
-        mail = f'ok ({len(os.listdir(MAIL_ROOT))} entries)'
+        if cfg['gmail']:
+            _gmail_connect().logout()
+            mail = f'ok (Gmail, {cfg["gmail"]})'
+        else:
+            mail = f'ok (Mail.app, {len(os.listdir(MAIL_ROOT))} entries)'
+    except (RuntimeError, imaplib.IMAP4.error) as e:
+        mail = f'NO ACCESS: {str(e)[:200]}'
     except FileNotFoundError:
-        mail = 'MISSING: set up at least one account in Mail.app and let it sync'
+        mail = 'MISSING: set up an account in Mail.app and let it sync, or use Gmail directly with: setup --gmail ADDRESS'
     except PermissionError:
         mail = 'NO ACCESS: give the app running this Full Disk Access (System Settings > Privacy & Security), then restart it'
     lightpanda = bool(_lightpanda_ws(os.environ.get('UNSUB_CDP', 'ws://127.0.0.1:9333')))
@@ -1571,6 +1671,17 @@ def cmd_setup(args: list[str]) -> None:
                               else "none found: install Google Chrome, or run Lightpanda"))
     print(f'Data folder: {DATA_DIR}')
     print(f'Config:      {json.dumps(cfg)}')
+
+
+def cmd_gmail_login() -> None:
+    addr = load_config()['gmail']
+    if not addr:
+        sys.exit('First run: unsub.py setup --gmail YOUR_ADDRESS')
+    if not sys.stdin.isatty():
+        sys.exit('The user must run this in a terminal and type the app password there. Never ask for it in chat.')
+    print(f'Create an app password for {addr} at https://myaccount.google.com/apppasswords (needs 2-Step Verification).')
+    print('Paste it below. It is stored in your macOS Keychain, not in a file.')
+    sys.exit(subprocess.run(['security', 'add-generic-password', '-U', '-s', 'email-unsub', '-a', addr, '-w'], check=False).returncode)
 
 
 def cmd_validate_post(url: str) -> None:
@@ -1661,12 +1772,14 @@ def main() -> None:
         sys.exit(1)
     cmd = args[0]
     if sys.platform != 'darwin':
-        sys.exit('email-unsub reads Mail.app data and needs macOS')
+        sys.exit('email-unsub needs macOS (Mail.app data, or Keychain for Gmail)')
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     DATA_DIR.chmod(0o700)
 
     if cmd == 'setup':
         cmd_setup(args[1:])
+    elif cmd == 'gmail-login':
+        cmd_gmail_login()
     elif cmd == 'scan':
         cmd_scan(int(args[args.index('--days') + 1]) if '--days' in args else 180)
     elif cmd == 'apply' and len(args) >= 2:
@@ -1681,12 +1794,6 @@ def main() -> None:
         if '--dry-run' not in args and not load_config()['junk_rules']:
             sys.exit('Junk rules are off. Turn them on with: unsub.py setup --junk-rules on')
         cmd_block('--dry-run' in args)
-    elif cmd == 'extract-senders':
-        cmd_extract_senders()
-    elif cmd == 'extract-urls':
-        cmd_extract_urls()
-    elif cmd == 'logged-domains':
-        cmd_logged_domains()
     elif cmd == 'validate-post' and len(args) == 2:
         cmd_validate_post(args[1])
     elif cmd == 'validate-mailto' and len(args) == 2:

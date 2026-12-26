@@ -1,12 +1,12 @@
 ---
 name: email-unsub
-description: Bulk unsubscribe from marketing emails. Use when the user wants to unsubscribe from emails, clean up their inbox, remove marketing emails, or reduce email spam. macOS only. Covers every account synced into Mail.app (iCloud, Gmail, IMAP) by reading its local files. Triggers on phrases like "unsubscribe from emails", "clean up my inbox", "bulk unsubscribe", "too many marketing emails", or "email cleanup".
-version: 3.0.0
+description: Bulk unsubscribe from marketing emails. Use when the user wants to unsubscribe from emails, clean up their inbox, remove marketing emails, or reduce email spam. macOS only. Covers every account synced into Mail.app (iCloud, Gmail, IMAP) by reading its local files, or one Gmail account directly. Triggers on phrases like "unsubscribe from emails", "clean up my inbox", "bulk unsubscribe", "too many marketing emails", or "email cleanup".
+version: 3.1.0
 ---
 
 # Email Bulk Unsubscribe Skill
 
-Bulk-unsubscribe using `List-Unsubscribe` headers read from Mail.app's local store. Mail.app syncs **all** of the user's accounts, including Gmail, so one local scan covers everything — do not use the Gmail MCP unless Gmail stops syncing to Mail.app (see Fallback).
+Bulk-unsubscribe using `List-Unsubscribe` headers read from Mail.app's local store. Mail.app syncs **all** of the user's accounts, including Gmail, so one local scan covers everything. If the user does not use Mail.app, use Gmail mode (last section). Do not use a Gmail connector for this.
 
 **Helper:** `${CLAUDE_SKILL_DIR}/unsub.py` — run it directly (`${CLAUDE_SKILL_DIR}/unsub.py <cmd>`). Its shebang runs it under [`uv`](https://docs.astral.sh/uv/), which supplies Python ≥3.12 and Playwright; never call it with `python3`. `${CLAUDE_SKILL_DIR}` is the folder holding this file; if it was not filled in for you, use that folder's path.
 
@@ -18,10 +18,11 @@ Bulk-unsubscribe using `List-Unsubscribe` headers read from Mail.app's local sto
 
 ## First run (once, when `config.json` is not in the data folder)
 
-1. Run `unsub.py setup`. If it reports `NO ACCESS`, `MISSING` or no browser, tell the user what it says and stop until the first two are fixed.
-2. Ask the user two things, then save the answers:
+1. Ask whether they read their mail in Mail.app. If not, and they use Gmail, follow "Gmail mode" first.
+2. Run `unsub.py setup`. If it reports `NO ACCESS`, `MISSING` or no browser, tell the user what it says and stop until the first two are fixed.
+3. Ask the user two things, then save the answers:
    - Do they have their own email domain? → `setup --own-domain example.com` (repeatable), so it is never unsubscribed.
-   - Should unsubscribed senders also go to Junk from now on? Explain that this adds Mail.app rules, deletes nothing, and can be undone. Only on a yes → `setup --junk-rules on`. It is off by default.
+   - Should unsubscribed senders also go to Junk from now on? Explain that this adds Mail.app rules (in Gmail mode: moves their new mail to Spam), deletes nothing, and can be undone. Only on a yes → `setup --junk-rules on`. It is off by default.
 
 **Repeatable run, in order:**
 1. `unsub.py scan --days N` (Step 1), then classify the ambiguous senders (Step 2).
@@ -81,6 +82,7 @@ It selects recent messages via Mail's Envelope Index, parses headers only, skips
 | `kept` / `processed` / `own` | already decided | none |
 | `spam` | freemail / risky TLD | none — recorded as spam on apply |
 | `keep` | critical-service domain | none — never unsubscribed |
+| `probably_keep` | the user has written to them, or they sent an order, receipt or code (the reason says which) | show the user as recommended keeps; never unsub without an explicit yes. A fake shop can also "confirm an order": if it is clearly a spoof, list it as spam |
 | `review` | looks like a person or charity | list for the user; never unsub without an explicit yes |
 | `ambiguous` | needs judgment | classify (Step 2) |
 
@@ -107,7 +109,7 @@ Write the decisions file. Domains only, no URLs:
 {"unsub": ["domain", ...], "keep": ["domain", ...], "spam": ["domain", ...]}
 ```
 
-`review` senders (people and charities) are refused unless also listed in `"approved_review": [...]`. Add them there only when the user names them. `CHECK:`-flagged senders are always refused for unsubscribe, because they are either a real critical service (→ `keep`) or a spoof (→ `spam`). Then run a dry run:
+`review` senders (people and charities) and `probably_keep` senders are refused unless also listed in `"approved_review": [...]`. Add them there only when the user names them. `CHECK:`-flagged senders are always refused for unsubscribe, because they are either a real critical service (→ `keep`) or a spoof (→ `spam`). Then run a dry run:
 
 ```bash
 ${CLAUDE_SKILL_DIR}/unsub.py apply ~/.local/share/email-unsub/run/decisions.json --dry-run
@@ -115,7 +117,7 @@ ${CLAUDE_SKILL_DIR}/unsub.py apply ~/.local/share/email-unsub/run/decisions.json
 
 The dry run writes the numbered table to `~/.local/share/email-unsub/run/review.txt` and prints totals and any `REFUSED` lines. The guardrails refuse kept, critical, spam and freemail domains even if you listed them. Show the user:
 - the totals and the top ~20 UNSUB senders
-- the KEEP recommendations
+- the KEEP recommendations, with the `probably_keep` senders and their reasons first
 - the path to the people/charities file and the review table
 
 Then ask: "Any to **keep** (by number or name), or **go ahead**?" **Do not continue until they explicitly confirm.** Edit the decisions file to reflect their changes.
@@ -163,8 +165,15 @@ Left alone on purpose, with the reason in that file: senders that also send orde
 - `unsub.py mark <status> <domain>...` records a decision by hand, e.g. the user says "always keep X" → `mark kept x.com`.
 - `unsub.py report` summarizes the audit log.
 - `unsub.py browse-probe <domain>...` tests the browser tier on senders **the user names**: it opens their unsubscribe pages, never clicks or types, and prints what it would do. Opening a link can itself unsubscribe, so never pick the domains yourself (a status in the state file is not consent). It still applies apply's refusals.
-- Browser tier tests: `uv run --with playwright --python 3.12 python -I ${CLAUDE_SKILL_DIR}/test_browser.py` (fake pages served inside the browser; no real site contacted).
+- Browser tier tests: `uv run --with playwright --python 3.12 python -I ${CLAUDE_SKILL_DIR}/test_browser.py` (fake pages served inside the browser; no real site contacted). Gmail tests: the same command with `test_gmail.py` (fake local server).
 
-## Fallback: Gmail via MCP (only if Gmail is no longer in Mail.app)
+## Gmail mode (beta, for people who do not use Mail.app)
 
-Never pipe MCP search results or message bodies through your own context. Delegate the whole extraction to a `model: "haiku"` subagent. It searches `unsubscribe after:<6 months ago>`, groups senders with `unsub.py extract-senders` (reading stdin), reads one body per sender, and runs `unsub.py extract-urls`. It returns only `domain<TAB>count<TAB>name<TAB>first subject<TAB>url` lines. Classify and confirm as above, then run `validate-post` / `execute-post` (or the mailto variants) per URL, and finish with `mark` to record the results.
+With `gmail` set in the config, the same commands read that one Gmail account over IMAP. Everything else (sorting, approval, guardrails, the browser) is unchanged. Unsubscribe emails go out through Gmail.
+
+Setup, once:
+1. `unsub.py setup --gmail their.address@gmail.com`
+2. The **user** runs `unsub.py gmail-login` in their own terminal (give them the full path) and types a Google app password there. It needs 2-Step Verification, goes straight into macOS Keychain, and some work or school accounts do not allow it. **Never ask for the password in chat, never type it, never read it from Keychain yourself.**
+3. `unsub.py setup` must then report `ok (Gmail, …)`.
+
+If `junk_rules` is on, each run moves inbox mail that unsubscribed senders sent after the day of the unsubscribe to Gmail's Spam folder, which also reports it to Gmail as spam; tell the user that before turning it on. Gmail filters cannot send mail to Spam, so the script also writes `gmail_filters.xml` in the data folder. The user can import it (Gmail Settings → Filters and Blocked Addresses → Import filters) to label later mail "Unsubscribed" and skip the inbox. They must delete the old email-unsub filters before importing a newer file. `setup --mail-app` switches back.
