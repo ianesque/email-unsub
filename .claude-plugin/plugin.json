@@ -1,0 +1,9 @@
+{
+  "name": "email-unsub",
+  "version": "3.0.0",
+  "description": "Bulk-unsubscribe from marketing email using Mail.app on macOS",
+  "author": { "name": "ianesque" },
+  "homepage": "https://github.com/ianesque/email-unsub",
+  "repository": "https://github.com/ianesque/email-unsub",
+  "license": "MIT"
+}

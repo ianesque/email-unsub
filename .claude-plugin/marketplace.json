@@ -1,0 +1,12 @@
+{
+  "name": "email-unsub",
+  "owner": { "name": "ianesque" },
+  "description": "Bulk-unsubscribe from marketing email using Mail.app on macOS",
+  "plugins": [
+    {
+      "name": "email-unsub",
+      "source": "./",
+      "description": "Bulk-unsubscribe from marketing email using Mail.app on macOS"
+    }
+  ]
+}

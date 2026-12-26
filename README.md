@@ -27,15 +27,25 @@ macOS asks once for permission to control Mail. It is used to send unsubscribe e
 
 ## Install
 
+In Claude Code:
+
+```
+/plugin install email-unsub --marketplace ianesque/email-unsub
+```
+
+On versions before 2.1.275, run `/plugin marketplace add ianesque/email-unsub`, then `/plugin install email-unsub@email-unsub`.
+
+Then start a new session and say **"unsubscribe from emails"**. The first run checks access to your mail and asks about your preferences.
+
+<details>
+<summary>Install as a plain skill instead</summary>
+
 ```bash
 git clone https://github.com/ianesque/email-unsub.git ~/.claude/skills/email-unsub
 ```
 
-```bash
-~/.claude/skills/email-unsub/unsub.py setup
-```
-
-Then start a new Claude Code session and say **"unsubscribe from emails"**.
+Use one method or the other, not both.
+</details>
 
 ## Privacy and safety
 
@@ -46,6 +56,8 @@ Then start a new Claude Code session and say **"unsubscribe from emails"**.
 - Everything it stores is in `~/.local/share/email-unsub/`, readable only by you. Set `EMAIL_UNSUB_HOME` to move it. The log contains unsubscribe links, so don't share it.
 
 ## Preferences
+
+Ask Claude to change any of these, or run `unsub.py` from the skill's folder yourself.
 
 | Command | Effect |
 |---|---|
