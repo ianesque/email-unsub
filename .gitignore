@@ -1,0 +1,7 @@
+__pycache__/
+.ruff_cache/
+.DS_Store
+*.jsonl
+state.json
+config.json
+run/
